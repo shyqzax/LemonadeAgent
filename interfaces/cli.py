@@ -45,10 +45,14 @@ def main():
     p.add_argument("--max-steps", type=int, default=25)
     p.add_argument("--serial", help="серийный номер, если подключено несколько устройств")
     p.add_argument("--root", action="store_true", help="запуск прямо на телефоне (Termux + su)")
+    p.add_argument("--brain", choices=("deepseek", "local"), default="deepseek",
+                   help="local — модель на телефоне через llama-server (только текст)")
     args = p.parse_args()
+    if args.brain == "local":
+        args.mode = "tree"  # скриншоты локальная модель не видит — не тратим на них время
 
     device = RootDevice() if args.root else AdbDevice(args.serial)
-    agent = Agent(device, Brain(), mode=args.mode, max_steps=args.max_steps, confirm=confirm,
+    agent = Agent(device, Brain(provider=args.brain), mode=args.mode, max_steps=args.max_steps, confirm=confirm,
                   ask=ask, on_step=print_step)
     print(f"Задача: {args.task}  (режим {args.mode}, до {args.max_steps} шагов)\n")
     try:

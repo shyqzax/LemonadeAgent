@@ -39,6 +39,28 @@ sel — выбран, on/off — переключатель) и/или скри�
 """
 
 
+ACTIONS = ["tap", "long_press", "type", "swipe", "open_app", "back", "home", "enter", "wait", "ask_user", "done"]
+
+# Схема ответа для локальной модели: llama-server превращает её в грамматику, и модель физически не может
+# выдать ничего, кроме JSON с действием из списка (Qwen3-1.7B без неё придумывал несуществующее «toggle»)
+ACTION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "thought": {"type": "string", "maxLength": 300},
+        "action": {"type": "string", "enum": ACTIONS},
+        "id": {"type": "integer"},
+        "text": {"type": "string"},
+        "enter": {"type": "boolean"},
+        "direction": {"type": "string", "enum": ["up", "down", "left", "right"]},
+        "app": {"type": "string"},
+        "success": {"type": "boolean"},
+        "summary": {"type": "string"},
+        "question": {"type": "string"},
+    },
+    "required": ["thought", "action"],
+}
+
+
 def parse_action(raw: str) -> dict:
     """Достаём JSON-действие из ответа модели (терпим ```json-обёртку и текст вокруг)."""
     start, end = raw.find("{"), raw.rfind("}")
@@ -56,10 +78,13 @@ class BrainError(RuntimeError):
     pass
 
 
-def api_request(path: str, payload: dict | None = None, timeout: float = 120, retries: int = 3) -> dict:
-    """GET (payload=None) или POST к OpenAI-совместимому API. Повторяет запрос при сетевых сбоях, 429 и 5xx."""
-    url = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com").rstrip("/") + path
-    headers = {"Authorization": "Bearer " + os.environ["DEEPSEEK_API_KEY"], "Content-Type": "application/json"}
+def api_request(path: str, payload: dict | None = None, timeout: float = 120, retries: int = 3,
+                base_url: str | None = None, api_key: str | None = None) -> dict:
+    """GET (payload=None) или POST к OpenAI-совместимому API. Повторяет запрос при сетевых сбоях, 429 и 5xx.
+    По умолчанию — DeepSeek; base_url/api_key — для локальной модели (llama-server на телефоне)."""
+    url = (base_url or os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com")).rstrip("/") + path
+    headers = {"Authorization": "Bearer " + (api_key or os.environ["DEEPSEEK_API_KEY"]),
+               "Content-Type": "application/json"}
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     for attempt in range(retries):
         try:
@@ -77,11 +102,24 @@ def api_request(path: str, payload: dict | None = None, timeout: float = 120, re
 
 
 class Brain:
-    def __init__(self, model: str | None = None, history_steps: int = 10):
-        if not os.getenv("DEEPSEEK_API_KEY"):
-            raise BrainError("нет DEEPSEEK_API_KEY в .env")
-        self.model = model or os.getenv("DEEPSEEK_MODEL", "deepseek-flash")
-        self.history_steps = history_steps
+    """provider="deepseek" — облако; provider="local" — llama-server на самом телефоне (этап 5):
+    бесплатно и офлайн, но только текст (скриншоты маленькие модели здесь не видят) и медленнее."""
+
+    def __init__(self, model: str | None = None, history_steps: int = 10, provider: str = "deepseek"):
+        self.provider, self.history_steps = provider, history_steps
+        if provider == "local":
+            self.base_url = os.getenv("LOCAL_LLM_URL", "http://127.0.0.1:8080/v1")
+            self.api_key, self.paid, self.timeout = os.getenv("LOCAL_LLM_KEY", "local"), False, 600
+            self.model = model or os.getenv("LOCAL_LLM_MODEL", "local")
+            # у Qwen3 по умолчанию включены «размышления» — на процессоре телефона это минуты на шаг
+            self.extra = {"chat_template_kwargs": {"enable_thinking": False},
+                          "response_format": {"type": "json_schema", "json_schema": {"schema": ACTION_SCHEMA}}}
+        else:
+            if not os.getenv("DEEPSEEK_API_KEY"):
+                raise BrainError("нет DEEPSEEK_API_KEY в .env")
+            self.base_url = self.api_key = None
+            self.paid, self.timeout, self.extra = True, 120, {}
+            self.model = model or os.getenv("DEEPSEEK_MODEL", "deepseek-flash")
 
     def decide(self, task: str, history: list[str], screen_text: str | None,
                image: bytes | None, image_size: tuple[int, int] | None,
@@ -94,6 +132,8 @@ class Brain:
         parts.append("Прошлые шаги:\n" + ("\n".join(history[-self.history_steps:]) or "(это первый шаг)"))
         if screen_text:
             parts.append("Текущий экран:\n" + screen_text)
+        if self.provider == "local":
+            image = None  # локальная модель текстовая
         if image:
             w, h = image_size
             parts.append(f"Скриншот во вложении, {w}x{h} px.")
@@ -105,10 +145,14 @@ class Brain:
         ]
         resp = api_request("/chat/completions", {
             # max_tokens включает и «размышления» модели: в трудных местах их бывает 700+ токенов
-            "model": self.model, "temperature": 0.2, "max_tokens": 4000,
+            "model": self.model, "temperature": 0.2, "max_tokens": 4000 if self.paid else 400,
             "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": content}],
-        })
+            **self.extra,
+        }, timeout=self.timeout, base_url=self.base_url, api_key=self.api_key)
         msg = resp["choices"][0]["message"]
         raw = msg.get("content") or ""
         reasoning = msg.get("reasoning_content") or ""  # пригодится для дистилляции на этапе 5
-        return parse_action(raw), raw, resp.get("usage") or {}, reasoning
+        usage = dict(resp.get("usage") or {})
+        if "timings" in resp:  # llama-server сообщает скорость: токенов/с на чтение промпта и на генерацию
+            usage["timings"] = resp["timings"]
+        return parse_action(raw), raw, usage, reasoning

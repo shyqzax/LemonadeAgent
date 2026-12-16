@@ -68,6 +68,7 @@ class Agent:
         run_dir.mkdir(parents=True, exist_ok=True)
         history: list[str] = []
         skill: list[str] = []  # удачный путь — пойдёт в память, если задача решена
+        recent: list[str] = []  # последние действия — ловим зацикливание
         prev_screen, prev_action, skill_added_at = None, None, None
         experience = self.memory.hint(task) if self.memory is not None else None
         known = self.memory.exact(task) if self.memory is not None and self.replay else None
@@ -118,11 +119,16 @@ class Agent:
 
                     for k in ("prompt_tokens", "completion_tokens"):
                         result[k] += usage.get(k) or 0
-                    step_cost = cost_usd(usage)
+                    step_cost = cost_usd(usage) if getattr(self.brain, "paid", True) else 0.0  # локальная — бесплатно
                     result["cost_usd"] += step_cost
                     thought = str(action.get("thought", ""))[:200]
                     short = {k: v for k, v in action.items() if k != "thought"}
                     history.append(f"{step}. {thought} → {json.dumps(short, ensure_ascii=False)} → {outcome}")
+                    recent.append(json.dumps(short, ensure_ascii=False, sort_keys=True))
+                    if len(recent) >= 3 and recent[-1] == recent[-2] == recent[-3]:
+                        # маленькая модель жала переключатель 6 раз подряд, не глядя, что он уже «on»
+                        history[-1] += (" — ⚠ это действие уже трижды подряд: посмотри на состояние экрана "
+                                        "(флаги on/off), возможно, задача уже выполнена или нужен другой путь")
                     record = {"step": step, "package": obs.package,
                               "elements": [[e.line(), e.bounds] for e in obs.elements],
                               "reasoning": reasoning, "raw": raw, "action": action, "outcome": outcome, "usage": usage,

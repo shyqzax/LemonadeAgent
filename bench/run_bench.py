@@ -58,14 +58,18 @@ def main():
     p.add_argument("--mode", choices=MODES, default="both")
     p.add_argument("--max-steps", type=int, default=20)
     p.add_argument("--name", default=datetime.now().strftime("%Y%m%d-%H%M"))
+    p.add_argument("--brain", choices=("deepseek", "local"), default="deepseek")
     args = p.parse_args()
+    if args.brain == "local":
+        args.mode = "tree"  # локальная модель текстовая
 
     tasks = [t for t in TASKS if not args.only or t.id in args.only.split(",")]
     out = ROOT / "logs" / "bench" / args.name
     out.mkdir(parents=True, exist_ok=True)
     device = RootDevice() if args.root else AdbDevice()
     memory = Memory(out / "memory.db") if args.memory else None
-    agent = Agent(device, Brain(), mode=args.mode, max_steps=args.max_steps, log_root=str(out / "runs"),
+    agent = Agent(device, Brain(provider=args.brain), mode=args.mode, max_steps=args.max_steps,
+                  log_root=str(out / "runs"),
                   memory=memory, autosave=False)
     saved = {(ns, k): device.shell(f"settings get {ns} {k}").strip() for ns, k in RESTORE_KEYS}
     rows = []
